@@ -1,94 +1,156 @@
 import torch
 import numpy as np
+from torch.distributions import Normal
+
 from env.flocking_env import FlockingEnv
-from models.gnn.gcn_network import GCNNetwork
+from models.actors.actorGCN import ActorGCN
+from models.critics.criticMLP import CriticMLP
 from models.policies.mappo import MAPPO
+from models.rolloutBuffer import RolloutBuffer
 
-def train():
-    num_uavs = 15
-    env = FlockingEnv(num_uavs=num_uavs, max_steps=1000)
-    
-    obs, edge_index = env.reset()
-    state_dim = obs.shape[1] # Should be 12 (pos, orn, vel, ang_vel)
-    action_dim = 4           #[vx, vy, yaw_rate, vz]
+
+# ==========================================
+# Graph Builder (k-NN)
+# ==========================================
+def get_adjacency_matrix(positions, k=5):
+    pos_tensor = torch.tensor(positions, dtype=torch.float32)
+    num_agents = pos_tensor.shape[0]
+
+    dist_matrix = torch.cdist(pos_tensor, pos_tensor, p=2)
+    adj_matrix = torch.zeros((num_agents, num_agents))
+
+    _, knn_indices = torch.topk(dist_matrix, k=k+1, largest=False)
+
+    for i in range(num_agents):
+        adj_matrix[i, knn_indices[i]] = 1.0
+
+    return adj_matrix
+
+
+def adj_to_edge_index(adj):
+    edges = adj.nonzero(as_tuple=False).t().contiguous()
+    return edges[[1, 0]]
+
+
+# ==========================================
+# TRAINING
+# ==========================================
+def train_swarm():
+
+    # ---------- Hyperparameters ----------
+    num_uavs = 8
+    obs_dim = 12
+    action_dim = 4
     hidden_dim = 64
-    
-    # 1. Initialize Actor and Critic using the SAME class
-    actor = GCNNetwork(state_dim, hidden_dim, action_dim, is_actor=True)
-    critic = GCNNetwork(state_dim, hidden_dim, output_dim=1, is_actor=False)
+    global_state_dim = num_uavs * obs_dim
+
+    num_episodes = 5000
+    steps_per_episode = 1000
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Training on: {device}")
+
+    # ---------- Environment ----------
+    env = FlockingEnv(
+        num_uavs=num_uavs,
+        safe_radius=0.5,
+        max_steps=steps_per_episode,
+        render=False
+    )
+
+    # ---------- Models ----------
+    actor = ActorGCN(obs_dim, hidden_dim, action_dim).to(device)
+    critic = CriticMLP(global_state_dim, hidden_dim).to(device)
+
     mappo = MAPPO(actor, critic)
-    
-    # 2. Pre-compute the GLOBAL Graph for the Centralized Critic
-    # A fully connected graph where every drone is connected to every drone
-    edge_index_global = torch.combinations(torch.arange(num_uavs), r=2).t().contiguous()
-    edge_index_global = torch.cat([edge_index_global, edge_index_global.flip(0)], dim=1)
 
-    epochs = 500
-    gamma = 0.99 # Discount factor
+    buffer = RolloutBuffer(
+        steps_per_episode,
+        num_uavs,
+        obs_dim,
+        global_state_dim,
+        action_dim,
+        device=device
+    )
 
-    for epoch in range(epochs):
-        obs, edge_local = env.reset()
-        
-        # Trajectory buffers
-        b_obs, b_edge_local, b_actions, b_log_probs, b_rewards, b_values = [],[], [], [], [],[]
-        
-        # --- PHASE 1: COLLECT TRAJECTORY ---
-        done = False
-        while not done:
-            # Actor uses LOCAL graph (Decentralized Execution)
-            action, log_prob = mappo.select_action(obs, edge_local)
-            
-            # Critic uses GLOBAL graph (Centralized Evaluation)
-            value = mappo.get_value(obs, edge_index_global)
-            
-            # Step the environment
-            next_obs, next_edge_local, reward, done = env.step(action.numpy())
-            
-            # Save to buffer
-            b_obs.append(obs)
-            b_edge_local.append(edge_local)
-            b_actions.append(action)
-            b_log_probs.append(log_prob)
-            b_rewards.append(reward)
-            b_values.append(value)
-            
+    # ==========================================
+    # TRAIN LOOP
+    # ==========================================
+    for episode in range(num_episodes):
+
+        obs, positions = env.reset()
+        obs = obs.to(device)
+
+        episode_reward = 0.0
+
+        for step in range(steps_per_episode):
+
+            # -------- Graph --------
+            adj_matrix = get_adjacency_matrix(positions, k=3).to(device)
+            edge_index = adj_to_edge_index(adj_matrix).to(device)
+
+            # -------- Global State --------
+            global_state = obs.flatten()
+
+            # -------- Actor + Critic --------
+            with torch.no_grad():
+                mean, std = actor(obs, edge_index)
+                dist = Normal(mean, std)
+
+                action = dist.sample()
+                log_prob = dist.log_prob(action).sum(dim=-1)
+
+                value = critic(global_state.unsqueeze(0)).squeeze(0)
+
+            # -------- Environment Step --------
+            action_np = action.cpu().numpy()
+            action_np = np.clip(action_np, -1.0, 1.0)
+
+            next_obs, next_positions, rewards, done = env.step(action_np)
+
+            next_obs = next_obs.to(device)
+            rewards = rewards.to(device)
+
+            episode_reward += rewards.sum().item()
+
+            # -------- Store in Buffer --------
+            buffer.insert(
+                obs=obs,
+                edge_index=edge_index,
+                global_state=global_state,
+                action=action,
+                log_prob=log_prob,
+                reward=rewards.mean().unsqueeze(0),   # CENTRALIZED
+                value=value.unsqueeze(0),             # CENTRALIZED
+                done=torch.tensor([float(done)], device=device)
+            )
+
             obs = next_obs
-            edge_local = next_edge_local
+            positions = next_positions
 
-        # --- PHASE 2: CALCULATE RETURNS & ADVANTAGES ---
-        b_returns =[]
-        R = 0
-        for r in reversed(b_rewards):
-            R = r + gamma * R
-            b_returns.insert(0, R)
-            
-        b_returns = torch.stack(b_returns)
-        b_values_tensor = torch.stack(b_values)
-        
-        # Advantage = Return - Baseline (Value)
-        b_advantages = b_returns - b_values_tensor
-        # Normalize advantages for stable training
-        b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
+            if done:
+                break
 
-        # --- PHASE 3: MAPPO UPDATE ---
-        # Group data into a list of tuples to pass to the update function
-        buffer =[]
-        for i in range(len(b_obs)):
-            buffer.append((
-                b_obs[i], 
-                b_edge_local[i], 
-                edge_index_global, # Global graph passed here!
-                b_actions[i], 
-                b_log_probs[i], 
-                b_returns[i], 
-                b_advantages[i]
-            ))
-            
-        mappo.update(buffer)
-        
-        # Print metrics
-        avg_reward = torch.stack(b_rewards).sum(dim=1).mean().item()
-        print(f"Epoch: {epoch + 1}/{epochs} | Average Episode Reward: {avg_reward:.2f}")
+        # ==========================================
+        # PPO UPDATE
+        # ==========================================
+        print(f"Episode {episode+1} | Reward: {episode_reward:.2f}")
+
+        with torch.no_grad():
+            next_global_state = obs.flatten().unsqueeze(0)
+            next_value = critic(next_global_state).squeeze(0)
+
+        advantages, returns = mappo.compute_gae(
+            buffer.rewards.squeeze(-1),
+            buffer.values.squeeze(-1),
+            next_value,
+            buffer.dones.squeeze(-1)
+        )
+
+        mappo.update(buffer, advantages, returns)
+
+        buffer.clear()
+
 
 if __name__ == "__main__":
-    train()
+    train_swarm()
