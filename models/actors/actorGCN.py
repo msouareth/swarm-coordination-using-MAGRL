@@ -16,41 +16,28 @@ class ActorGCN(nn.Module):
             nn.Linear(hidden_dim, 64),
             nn.ReLU(),
             nn.Linear(64, action_dim),
-            nn.Tanh(),  
         )
 
 
         self.log_std = nn.Parameter(torch.full((1, action_dim), -1.0))
 
 
-    def forward(self, x: torch.Tensor, edge_index: torch.Tensor):
-        
+    def forward(self, x, edge_index):
         x = torch.relu(self.conv1(x, edge_index))
         x = torch.relu(self.conv2(x, edge_index))
+
         mean = self.policy_head(x)
         std = torch.exp(self.log_std).expand_as(mean)
-        return mean, std
-
-
-    def get_action(self, x: torch.Tensor, edge_index: torch.Tensor,
-                   deterministic: bool = False):
-        
-        mean, std = self.forward(x, edge_index)
-
-        if deterministic:
-            return mean.detach(), None
 
         dist = Normal(mean, std)
-        action = dist.sample()
-        log_prob = dist.log_prob(action).sum(dim=-1)  
-        action = torch.clamp(action, -1.0, 1.0)
-        return action.detach(), log_prob.detach()
 
-    def evaluate_actions(self, x: torch.Tensor, edge_index: torch.Tensor,
-                         actions: torch.Tensor):
-        
-        mean, std = self.forward(x, edge_index)
-        dist = Normal(mean, std)
-        log_prob = dist.log_prob(actions).sum(dim=-1)
+        pre_tanh = dist.rsample()
+        action = torch.tanh(pre_tanh)
+
+        log_prob = dist.log_prob(pre_tanh) - torch.log(1 - action.pow(2) + 1e-6)
+        log_prob = log_prob.sum(dim=-1)
+
         entropy = dist.entropy().sum(dim=-1)
-        return log_prob, entropy
+
+        return action, log_prob, entropy
+        

@@ -7,19 +7,19 @@ class RolloutBuffer:
         self.num_steps = num_steps
         self.device = device
 
-        self.obs = torch.zeros(num_steps, num_agents, obs_dim).to(device)
-        self.global_states = torch.zeros(num_steps, global_state_dim).to(device)
+        self.obs = torch.zeros(num_steps, num_agents, obs_dim).to(device) # observation of each agent's "decentralized actor"
+        self.global_states = torch.zeros(num_steps, global_state_dim).to(device)   # concatenation of all agent's observation for "centralized critic"
 
         self.actions = torch.zeros(num_steps, num_agents, action_dim).to(device)
         self.log_probs = torch.zeros(num_steps, num_agents).to(device)
 
         # CENTRALIZED
-        self.rewards = torch.zeros(num_steps, 1).to(device)
-        self.values = torch.zeros(num_steps, 1).to(device)
+        self.rewards = torch.zeros(num_steps, 1).to(device)  #shared reward 
+        self.values = torch.zeros(num_steps, 1).to(device)  #output of critic = V(s)
         self.dones = torch.zeros(num_steps, 1).to(device)
 
         # Graph
-        self.edge_indices = []  # cannot preallocate
+        self.edge_indices = []  # cannot preallocate graph may change
 
     def insert(self, obs, edge_index, global_state, action, log_prob, reward, value, done):
 

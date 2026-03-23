@@ -8,11 +8,10 @@ from models.critics.criticMLP import CriticMLP
 from models.policies.mappo import MAPPO
 from models.rolloutBuffer import RolloutBuffer
 
+import matplotlib.pyplot as plt
 
-# ==========================================
-# Graph Builder (k-NN)
-# ==========================================
-def get_adjacency_matrix(positions, k=5):
+
+def get_adjacency_matrix(positions, k=3):
     pos_tensor = torch.tensor(positions, dtype=torch.float32)
     num_agents = pos_tensor.shape[0]
 
@@ -32,12 +31,8 @@ def adj_to_edge_index(adj):
     return edges[[1, 0]]
 
 
-# ==========================================
-# TRAINING
-# ==========================================
 def train_swarm():
 
-    # ---------- Hyperparameters ----------
     num_uavs = 8
     obs_dim = 12
     action_dim = 4
@@ -50,15 +45,13 @@ def train_swarm():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Training on: {device}")
 
-    # ---------- Environment ----------
     env = FlockingEnv(
         num_uavs=num_uavs,
         safe_radius=0.5,
         max_steps=steps_per_episode,
-        render=False
+        render=True
     )
 
-    # ---------- Models ----------
     actor = ActorGCN(obs_dim, hidden_dim, action_dim).to(device)
     critic = CriticMLP(global_state_dim, hidden_dim).to(device)
 
@@ -73,9 +66,8 @@ def train_swarm():
         device=device
     )
 
-    # ==========================================
-    # TRAIN LOOP
-    # ==========================================
+    all_rewards = []
+
     for episode in range(num_episodes):
 
         obs, positions = env.reset()
@@ -85,27 +77,23 @@ def train_swarm():
 
         for step in range(steps_per_episode):
 
-            # -------- Graph --------
+            
             adj_matrix = get_adjacency_matrix(positions, k=3).to(device)
             edge_index = adj_to_edge_index(adj_matrix).to(device)
 
-            # -------- Global State --------
+            
             global_state = obs.flatten()
 
-            # -------- Actor + Critic --------
+            
             with torch.no_grad():
-                mean, std = actor(obs, edge_index)
-                dist = Normal(mean, std)
-
-                action = dist.sample()
-                log_prob = dist.log_prob(action).sum(dim=-1)
+                action, log_prob, entropy = actor(obs, edge_index)
 
                 value = critic(global_state.unsqueeze(0)).squeeze(0)
 
-            # -------- Environment Step --------
+           
+           
             action_np = action.cpu().numpy()
             action_np = np.clip(action_np, -1.0, 1.0)
-
             next_obs, next_positions, rewards, done = env.step(action_np)
 
             next_obs = next_obs.to(device)
@@ -113,15 +101,14 @@ def train_swarm():
 
             episode_reward += rewards.sum().item()
 
-            # -------- Store in Buffer --------
             buffer.insert(
                 obs=obs,
                 edge_index=edge_index,
                 global_state=global_state,
                 action=action,
                 log_prob=log_prob,
-                reward=rewards.mean().unsqueeze(0),   # CENTRALIZED
-                value=value.unsqueeze(0),             # CENTRALIZED
+                reward=rewards.mean().unsqueeze(0),   
+                value=value.unsqueeze(0),             
                 done=torch.tensor([float(done)], device=device)
             )
 
@@ -131,10 +118,12 @@ def train_swarm():
             if done:
                 break
 
-        # ==========================================
-        # PPO UPDATE
-        # ==========================================
+        all_rewards.append(episode_reward)
         print(f"Episode {episode+1} | Reward: {episode_reward:.2f}")
+
+        if (episode + 1) % 50 == 0:
+            torch.save(actor.state_dict(), f"results/checkpoints/model{episode+1}.pth")
+            print(f"Saved models at episode {episode+1}")
 
         with torch.no_grad():
             next_global_state = obs.flatten().unsqueeze(0)
@@ -150,7 +139,15 @@ def train_swarm():
         mappo.update(buffer, advantages, returns)
 
         buffer.clear()
-
+    
+    plt.figure()
+    plt.plot(episode_rewards)
+    plt.xlabel("Episode")
+    plt.ylabel("Total Reward")
+    plt.title("MAPPO UAV Flocking Training Curve")
+    plt.grid(True)
+    plt.savefig("results/plots/training_curve.png")
+    plt.show()  
 
 if __name__ == "__main__":
     train_swarm()
