@@ -5,10 +5,10 @@ from torch_geometric.data import Data, Batch
 
 class MAPPO:
     def __init__(self, actor, critic,
-                 lr_actor=1e-4, lr_critic=1e-3,
+                 lr_actor=1e-4, lr_critic=3e-4,
                  gamma=0.99, lam=0.95,
                  clip_param=0.2, ppo_epochs=5,
-                 entropy_coef=0.01):
+                 entropy_coef=0.005):
 
         self.actor = actor
         self.critic = critic
@@ -26,13 +26,14 @@ class MAPPO:
 
     def compute_gae(self, rewards, values, next_value, dones):
 
-        T, num_agents = rewards.shape
+        T = rewards.shape[0]
 
         advantages = torch.zeros_like(rewards)
-        last_gae = torch.zeros(num_agents, device=rewards.device)
+        last_gae = 0.0
 
         for t in reversed(range(T)):
             mask = 1.0 - dones[t]
+
             delta = rewards[t] + self.gamma * next_value * mask - values[t]
 
             last_gae = delta + self.gamma * self.lam * mask * last_gae
@@ -51,6 +52,7 @@ class MAPPO:
             for batch in batches:
                 obs_b, edge_b, global_b, actions_b, old_log_probs_b, returns_b, adv_b = batch
                 B, num_agents, action_dim = actions_b.shape
+                
 
                 data_list =[Data(x=obs_b[i], edge_index=edge_b[i]) for i in range(B)]
                 pyg_batch = Batch.from_data_list(data_list).to(obs_b.device)
@@ -85,4 +87,6 @@ class MAPPO:
                 critic_loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 0.5)
                 self.critic_optimizer.step()
+
+        print(f"Update done | Actor loss: {actor_loss.item():.4f} | Critic loss: {critic_loss.item():.4f}")
 
